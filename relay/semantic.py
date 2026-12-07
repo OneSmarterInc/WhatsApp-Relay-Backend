@@ -10,6 +10,7 @@ import urllib.request
 from django.db import transaction
 from django.db.models import Exists, OuterRef
 from .models import SemanticDocument, Message
+from .query_matching import expand, topic_matches
 
 EMBED_MODEL=settings.AI_EMBEDDING_MODEL
 DIMENSIONS=settings.SEARCH_EMBEDDING_DIMENSIONS
@@ -111,6 +112,7 @@ def retrieve(question,messages,translated=None, *, require_relevance=False):
     heap=[]; scanned=0; serial=0
     stop={'what','when','where','which','who','how','the','was','were','are','and','for','from','about','have','has','did','does','please','tell','show','said','message','messages','chat','chats'}
     terms={word for q in queries for word in re.findall(r'\w+',q.casefold()) if len(word)>2 and word not in stop}
+    expanded_terms = expand(terms)
     for document in documents.iterator(chunk_size=64):
         if document.content_hash!=content_hash(document.message):
             document.delete()
@@ -121,11 +123,15 @@ def retrieve(question,messages,translated=None, *, require_relevance=False):
             vector=part['vector']
             if len(vector)!=DIMENSIONS:raise SemanticError('Stored index is invalid. Rebuild the semantic index.')
             score=max(sum(a*b for a,b in zip(q,vector)) for q in question_vectors)
-            if require_relevance and score < settings.SEARCH_MIN_SIMILARITY_PERCENT / 100:
-                continue
             # Exact names/details complement multilingual semantic recall; never prefilter candidates.
             words=set(re.findall(r'\w+',part['text'].casefold()))
+            named_match = any(topic_matches([w for w in re.findall(r'\w+', q.casefold()) if w not in stop], part['text']) for q in queries)
+            lexical = bool(expanded_terms & words) or named_match
+            if require_relevance and not lexical and score < settings.SEARCH_MIN_SIMILARITY_PERCENT / 100:
+                continue
             rank=score+(0.15*len(terms & words)/len(terms) if terms else 0)
+            if require_relevance and named_match:
+                rank = max(rank, 1.0)  # Preserve exact short project/acronym matches.
             serial+=1
             m=document.message
             record={'id':m.id,'sender':m.sender,'text':part['text'],'timestamp':m.timestamp,'chat_id':m.chat_id,'chat__name':m.chat.name,'excerpt_start':part['start'],'excerpt_end':part['end'],'similarity':round(score,4)}
@@ -156,7 +162,8 @@ def with_context(records,messages):
         if anchor is None:continue
         for before in (True,False):
             if added>=2 or len(result)>=settings.SEARCH_RETRIEVAL_COUNT:break
-            rows=messages.filter(chat_id=anchor.chat_id,system=False,timestamp__gte=anchor.timestamp-timedelta(minutes=5),timestamp__lte=anchor.timestamp+timedelta(minutes=5)).exclude(pk__in=seen)
+            window=timedelta(minutes=settings.SEARCH_CONTEXT_WINDOW_MINUTES)
+            rows=messages.filter(chat_id=anchor.chat_id,system=False,timestamp__gte=anchor.timestamp-window,timestamp__lte=anchor.timestamp+window).exclude(pk__in=seen)
             condition=Q(timestamp__lt=anchor.timestamp)|Q(timestamp=anchor.timestamp,source_line__lt=anchor.source_line) if before else Q(timestamp__gt=anchor.timestamp)|Q(timestamp=anchor.timestamp,source_line__gt=anchor.source_line)
             row=rows.filter(condition).select_related('chat').order_by('-timestamp' if before else 'timestamp','-source_line' if before else 'source_line').first()
             if row:

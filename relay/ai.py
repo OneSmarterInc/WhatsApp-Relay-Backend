@@ -14,6 +14,7 @@ from rest_framework.exceptions import ValidationError
 from .models import Chat, Message
 from .localization import language_of, localized_answer, phrase, fact_signature
 from .limits import limit
+from .query_matching import topic_matches
 
 MODEL = settings.AI_ANSWER_MODEL
 LOCK = threading.BoundedSemaphore(1)
@@ -78,6 +79,19 @@ def missing_answer(related=False):
             'results': [], 'grounded': False, 'answer_language': 'en', 'answer_mode': 'insufficient_evidence' if related else 'no_relevant_messages'}
 
 
+def topic_lookup(question):
+    """Bare topics request matching messages, not a factual conclusion."""
+    words = re.findall(r'\w+', question.casefold())
+    factual = {'who','what','when','where','why','how','which','is','are','was','were','did','does','do','can','will','has','have','status','deadline','complete','completed','done','ready','kab','kya','kaun','hai','hain'}
+    return words if 1 <= len(words) <= 3 and not set(words) & factual and '?' not in question else []
+
+
+def source_answer(records):
+    selected = [dict(row, citation=i+1) for i,row in enumerate(records)]
+    return {'answer': 'Matching imported messages:\n\n' + '\n\n'.join(f'[{r["citation"]}] {r["sender"]} ({r["chat__name"]}):\n{r["text"]}' for r in selected),
+            'results': selected, 'grounded': True, 'answer_language': 'en', 'answer_mode': 'source_excerpt'}
+
+
 def generate(question, records, english_question=None, strict=False, model=None, max_tokens=None):
     model=model or MODEL
     language='en'  # Product preference: responses are always English.
@@ -97,6 +111,13 @@ def generate(question, records, english_question=None, strict=False, model=None,
     if not sources:
         raise ModelFailure('Source context exceeds local model budget')
     if strict:
+        lookup = topic_lookup(english_question)
+        exact = [r for r in records if lookup and not r.get('context_only') and topic_matches(lookup, r['text'])]
+        if exact:
+            return source_answer(exact)
+        if not lookup:
+            from .answer_synthesis import synthesize
+            return synthesize(english_question, records)
         records, related = relevant_evidence(english_question, records)
         if not records: return missing_answer(related)
         sources = [{'source': i+1, 'sender': r['sender'], 'chat': r['chat__name'], 'text': r['text'], 'timestamp': r.get('timestamp')} for i,r in enumerate(records)]
@@ -140,7 +161,9 @@ def generate(question, records, english_question=None, strict=False, model=None,
             text='Here is what the imported messages say:\n\n'+'\n\n'.join(f'[{r["citation"]}] {r["sender"]} ({r["chat__name"]}):\n{r["text"]}' for r in selected)
             mode='source_excerpt'
         return {'answer':text,'results':selected,'model':model,'grounded':True,'answer_mode':mode,'answer_language':language}
-    except (OSError,ValueError,KeyError,TypeError) as exc:
+    except OSError as exc:
+        raise SemanticError('The local AI service did not respond. Check Ollama and retry; no answer was saved.') from exc
+    except (ValueError,KeyError,TypeError) as exc:
         raise ModelFailure from exc
 
 class Ask(APIView):
@@ -188,7 +211,7 @@ class Ask(APIView):
         except SemanticError as exc:
             return Response({'detail':str(exc)},status=503)
         except ModelFailure:
-            return Response({'detail':'The local model is unavailable, timed out, or returned invalid citations. Check Ollama and try again.'},status=503)
+            return Response({'detail':'The local AI response could not be verified against your messages. No answer was saved. Try a more specific question or open the original messages in Explore.', 'code':'answer_validation_failed'},status=503)
         finally:
             LOCK.release()
         result.update(count=len(result['results']),has_more=False,retrieval='semantic',embedding_model=EMBED_MODEL)

@@ -253,6 +253,17 @@ placed in Expo public environment variables.
 
 # Saved Ask answers
 
+Factual Ask questions now use claim-level answer synthesis followed by a separate local
+verification pass over the supplied messages. Each claim needs exact source quotes;
+dates, numbers and units cannot be introduced without quoted evidence. The reviewer
+checks status, identities, uncertainty, conflicts and follow-up relationships before
+the answer is shown. Invalid structured output remains an error; unsupported claims
+produce an insufficient-evidence response. Bare topic lookups still return matching excerpts.
+Adjacent context uses `SEARCH_CONTEXT_WINDOW_MINUTES` (default 1440), is bounded in count,
+and stays within the selected user's chat/project scope. It does not imply a reply relationship.
+This checks retrieved excerpts, not the entire library in one prompt; local-model judgments
+still require real-chat evaluation. Existing saved answers are unchanged snapshots.
+
 Ask applies a minimum raw cosine score before keyword boosts (`SEARCH_MIN_SIMILARITY_PERCENT`, default 35).
 This is a retrieval filter, not an accuracy percentage; tune it against representative multilingual questions.
 A separate local evidence review checks whether each candidate answers the question, is merely related,
