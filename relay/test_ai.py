@@ -15,7 +15,7 @@ class AskTests(TestCase):
             Message.objects.create(chat=chat,text=text,sender='A',timestamp=timezone.now(),source_line=1,fingerprint=str(chat.pk))
         self.client.force_login(self.a)
         from .workspace_views import FIELDS
-        retrieval=patch('relay.ai.retrieve',side_effect=lambda q,ms,*args:list(ms.values(*FIELDS)))
+        retrieval=patch('relay.ai.retrieve',side_effect=lambda q,ms,*args,**kwargs:list(ms.values(*FIELDS)))
         retrieval.start();self.addCleanup(retrieval.stop)
 
     @patch('relay.ai.generate')
@@ -105,4 +105,5 @@ class AskTests(TestCase):
         self.chat.delete()
         result=self.client.post('/api/ask/',{'query':'क्या हुआ?'},content_type='application/json').json()
         self.assertEqual(result['answer_language'],'en')
-        self.assertIn('No messages',result['answer'])
+        self.assertIn('No relevant messages',result['answer'])
+        self.assertEqual(result['answer_mode'],'no_relevant_messages')

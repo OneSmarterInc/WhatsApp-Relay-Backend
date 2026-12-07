@@ -3,6 +3,29 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from .models import User, Chat, Message
 
 class SecurityTests(TestCase):
+    def test_repeat_import_preview_counts_and_no_duplicate_processing(self):
+        from unittest.mock import patch
+        from django.test import override_settings
+        content=b'20/11/2026, 10:10 - Rahul: Project update'
+        first=self.client.post('/api/imports/preview/', {'file':SimpleUploadedFile('chat.txt',content),'name':'Team'}).json()
+        self.client.post(f"/api/imports/{first['id']}/confirm/")
+        chat=Chat.objects.get(owner=self.a)
+        second=self.client.post('/api/imports/preview/', {'file':SimpleUploadedFile('chat.txt',content),'chat_id':str(chat.pk)}).json()
+        self.assertEqual((second['new_count'],second['duplicate_count']), (0,1))
+        with override_settings(USER_MAX_MESSAGES=1), patch('relay.processing.enqueue') as enqueue:
+            result=self.client.post(f"/api/imports/{second['id']}/confirm/")
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.json()['inserted'],0)
+            enqueue.assert_not_called()
+        extra=content+b'\n20/11/2026, 10:11 - Rahul: Next update'
+        third=self.client.post('/api/imports/preview/', {'file':SimpleUploadedFile('chat.txt',extra),'chat_id':str(chat.pk)}).json()
+        self.assertEqual((third['new_count'],third['duplicate_count']), (1,1))
+        self.client.post(f"/api/imports/{third['id']}/confirm/")
+        self.assertEqual(Message.objects.filter(chat=chat).count(),2)
+        self.client.force_login(self.b)
+        response=self.client.post('/api/imports/preview/', {'file':SimpleUploadedFile('chat.txt',content),'chat_id':str(chat.pk)})
+        self.assertEqual(response.status_code,404)
+
     def setUp(self):
         self.a=User.objects.create_user('a@example.com','Long-test-password-923')
         self.b=User.objects.create_user('b@example.com','Long-test-password-923')

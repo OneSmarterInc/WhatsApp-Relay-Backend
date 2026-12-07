@@ -111,6 +111,8 @@ def useful_name(name, kind):
     if not valid_name(name) or acknowledgement(name):
         return False
     value = normalized(name)
+    if value in {'forwarded image', 'forwarded message', 'image', 'video', 'document', 'excel sheet', 'zoom call link'}:
+        return False
     if kind == 'project' and value in {'tensorflow', 'opencv', 'python', 'react', 'django', 'postgresql', 'javascript', 'typescript', 'github', 'chatgpt', 'whatsapp'}:
         return False
     if kind in ('work', 'task') and re.search(r'\b(holiday|holidays|interns|invitation|attendance)\b', value):
@@ -223,6 +225,11 @@ def candidates(documents, groups):
 
 def discover(documents, groups):
     """Return only the documents actually sent and validated, source-backed labels."""
+    # Skip content that cannot supply a useful subject before calling the model.
+    ignored = [doc for doc in documents if getattr(doc.message, 'system', False) or acknowledgement(doc.message.text) or re.fullmatch(r'(?:<[^>]*omitted>|\*?\*?forwarded image\*?\*?|\S+\.(?:xlsx?|csv|pdf|docx?|zip|png|jpg|txt))', doc.message.text.strip(), re.I)]
+    documents = [doc for doc in documents if doc not in ignored]
+    if not documents:
+        return [(doc, []) for doc in ignored]
     known = candidates(documents, groups)
     for document in documents:
         for name in explicit_projects(document.message.text):
@@ -306,7 +313,7 @@ def discover(documents, groups):
         if proposal['kind'] == 'project' and useful_name(proposal['name'], 'project') and mentions(proposal['name'], sources[source_index-1]['text']):
             key = topic_id(proposal['name'])
             known.setdefault(key, {'name': proposal['name'].strip(), 'kind': 'project', 'parts': selected[source_index-1][0].chunks})
-    results = []
+    results = [(doc, []) for doc in ignored]
     for index, (doc, part) in enumerate(selected, 1):
         label = None
         item = proposed.get(index)

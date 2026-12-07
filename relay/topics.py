@@ -14,7 +14,7 @@ from .semantic import model_version, index_pending, content_hash, SemanticError
 from .ai import LOCK, generate, ModelFailure
 from .limits import limit
 from .topic_language import localize_topic
-from .topic_discovery import DISCOVERY_VERSION, BATCH_SIZE, discover, mentions, topic_id, valid_name, useful_name, project_catalog, supported_work_title
+from .topic_discovery import DISCOVERY_VERSION, BATCH_SIZE, discover, mentions, topic_id, valid_name, useful_name, project_catalog, supported_work_title, project_mentions
 
 CLASS_VERSION = DISCOVERY_VERSION
 from config.runtime import fingerprint
@@ -27,12 +27,12 @@ def registry_signature(registry):
 
 
 def grouped(owner, version=None):
+    registry = project_catalog(Message.objects.filter(chat__owner=owner).order_by('timestamp', 'chat_id', 'source_line'))
     rows = MessageTopics.objects.filter(message__chat__owner=owner)
     if version:
         rows = rows.filter(version=version)
-    else:
-        current_registry = project_catalog(Message.objects.filter(chat__owner=owner).order_by('timestamp', 'chat_id', 'source_line').iterator(chunk_size=200))
-        rows = rows.filter(version__startswith=CLASS_VERSION + ':', version__endswith=':' + registry_signature(current_registry))
+    # Reads retain the last saved assignments while the worker rebuilds them.
+    # Explicit-version worker reads still require the current configuration.
     groups = {}
     for item in rows.select_related('message__chat', 'message__semantic_document').order_by('message__timestamp', 'message_id').iterator(chunk_size=100):
         m = item.message
@@ -40,6 +40,8 @@ def grouped(owner, version=None):
             continue
         for label in item.labels:
             name = label.get('name')
+            if label.get('kind') == 'project' and label.get('score', 0) >= 1 and not project_mentions(registry.get(label.get('topic'), {'name': name}), m.text):
+                continue
             if not valid_name(name) or label.get('topic') != topic_id((label['parent'] + ':' if label.get('parent') else '') + name):
                 continue
             structural = label.get('structural') is True and name == 'General work' and label.get('parent')
@@ -69,19 +71,33 @@ def grouped(owner, version=None):
 
 
 def signature(rows, version):
-    value = SUMMARY_VERSION + version + '|'.join(sorted(str(m.pk) + ':' + content_hash(m) for m, _ in rows))
+    # Registry additions elsewhere do not change this group's source evidence.
+    stable_version = version.rsplit(':', 1)[0]
+    value = SUMMARY_VERSION + stable_version + '|'.join(sorted(str(m.pk) + ':' + content_hash(m) for m, _ in rows))
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def cards_for(owner, groups, version):
+def cards_for(owner, groups, version, retain_saved=False):
     cache = {s.topic: s for s in TopicSummary.objects.filter(owner=owner)}
     cards = []
     for key, group in groups.items():
         rows = group['rows']
         summary = cache.get(key)
+        current = bool(summary and summary.fingerprint == signature(rows, version))
+        # Only retain cached prose if every cited message still exists unchanged
+        # inside this group. Deleted/moved/edited sources must never leak back in.
+        originals = {str(m.pk): m for m, _ in rows}
+        saved_valid = bool(summary and summary.payload.get('results'))
+        if saved_valid:
+            for source in summary.payload['results']:
+                message = originals.get(str(source.get('id')))
+                if not message or source.get('text') != message.text[source.get('excerpt_start', 0):source.get('excerpt_end', len(message.text))]:
+                    saved_valid = False
+                    break
         cards.append({'id': key, 'name': group['name'], 'kind': group['kind'],
+            'updating': not current and bool(rows),
             'message_count': len(rows), 'chat_count': len({m.chat_id for m, _ in rows}),
-            'summary': {'answer': 'No direct messages yet. Open this item to organize its work.', 'results': [], 'sampled_messages': 0, 'answer_mode': 'source_excerpt'} if not rows else summary.payload if summary and summary.fingerprint == signature(rows, version) else None})
+            'summary': {'answer': 'No direct messages yet. Open this item to organize its work.', 'results': [], 'sampled_messages': 0, 'answer_mode': 'source_excerpt'} if not rows else summary.payload if current or (retain_saved and saved_valid) else None})
     return sorted(cards, key=lambda card: (-card['message_count'], card['name'].casefold(), card['id']))
 
 
@@ -177,6 +193,13 @@ class PrepareTopics(APIView):
             embedding_version = model_version()
             registry = project_catalog(messages.order_by('timestamp', 'chat_id', 'source_line').iterator(chunk_size=200))
             version = CLASS_VERSION + ':' + embedding_version + ':' + registry_signature(registry)
+            # New project names should not invalidate existing supported assignments.
+            # Reconsider unassigned messages when the catalog changes instead.
+            reusable = MessageTopics.objects.filter(message__in=messages, version__startswith=CLASS_VERSION + ':' + embedding_version + ':').exclude(version=version).select_related('message')
+            for item in reusable:
+                supported = all(label.get('kind') != 'project' or label.get('score', 0) < 1 or project_mentions(registry.get(label.get('topic'), {'name':label.get('name', '')}), item.message.text) for label in item.labels)
+                if item.labels and supported and item.content_hash == content_hash(item.message):
+                    MessageTopics.objects.filter(pk=item.pk, version=item.version).update(version=version)
             repair_stale(messages, embedding_version)
             checkpoint('semantic indexing',SemanticDocument.objects.filter(message__in=messages,version=embedding_version).count(),count)
             remaining = index_pending(messages, embedding_version)
@@ -211,7 +234,9 @@ class PrepareTopics(APIView):
                     try:
                         assignments = discover(documents[:1], registry)
                     except ModelFailure:
-                        assignments = [(documents[0], [])] if documents else []
+                        # Failure is not evidence that a message has no project.
+                        # Keep the previous assignment and allow a visible retry.
+                        raise
                 for doc, labels in assignments:
                     with transaction.atomic():
                         current = Message.objects.select_for_update().filter(pk=doc.message_id, chat__owner=request.user).first()

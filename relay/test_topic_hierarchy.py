@@ -11,6 +11,18 @@ class HierarchyTests(TestCase):
     reindex = fixtures.CorrectionTests.reindex
     correct = fixtures.CorrectionTests.correct
 
+    def test_hidden_cards_preserve_groups_and_are_owner_scoped(self):
+        groups = grouped(self.owner)
+        cards = cards_for(self.owner, groups, '')
+        record, _ = TopicCorrections.objects.get_or_create(owner=self.owner)
+        record.state['hidden_card_names'] = [groups[self.first]['name']]
+        record.save()
+        self.assertNotIn(self.first, [c['id'] for c in nest_cards(self.owner, groups, cards)])
+        self.assertIn(self.first, grouped(self.owner))
+        record.state['hidden_card_names'] = []
+        record.save()
+        self.assertIn(self.first, [c['id'] for c in nest_cards(self.owner, groups, cards)])
+
     def edit(self, topic, **data):
         return self.client.post(f'/api/topics/{topic}/structure/', data, content_type='application/json')
 

@@ -30,6 +30,26 @@ def extract_response(path, payload, **kwargs):
 
 
 class TopicTests(TestCase):
+    def test_old_cards_and_sources_remain_available_on_configuration_change(self):
+        first=self.prepare()['topics'][0]
+        MessageTopics.objects.filter(message__chat__owner=self.a).update(version='old-discovery:old-embedding:registry')
+        data=self.client.get('/api/processing/').json()
+        self.assertEqual(data['topics'][0]['id'],first['id'])
+        self.assertTrue(data['topics'][0]['updating'])
+        self.assertIsNotNone(data['topics'][0]['summary'])
+        self.assertEqual(self.client.get(f"/api/topics/{first['id']}/messages/").status_code,200)
+        self.message.delete()
+        self.assertEqual(self.client.get('/api/processing/').json()['topics'],[])
+
+    def test_new_project_does_not_reclassify_existing_project(self):
+        self.prepare()
+        self.model.reset_mock()
+        self.add(self.chat,'Campus Scraper deployment ready',1)
+        self.prepare()
+        for call in self.model.call_args_list:
+            payload=json.loads(call.args[1]['messages'][1]['content'])
+            self.assertFalse(any(source['text']==self.message.text for source in payload['messages']))
+
     def setUp(self):
         self.a = User.objects.create_user('topics-a@example.test', 'Very-long-password-942')
         self.b = User.objects.create_user('topics-b@example.test', 'Very-long-password-942')
@@ -133,13 +153,11 @@ class TopicTests(TestCase):
         self.assertEqual(summary['answer_language'], 'en'); self.assertEqual(summary['answer_mode'], 'source_excerpt')
         self.assertEqual(summary['results'][0]['text'], self.message.text)
 
-    def test_invalid_model_response_leaves_message_ungrouped(self):
+    def test_invalid_model_response_leaves_message_pending_for_retry(self):
         self.model.return_value = envelope([{'source': 999, 'name': 'MySelfPay', 'kind': 'project'}]); self.model.side_effect = None
         r = self.client.post('/api/topics/prepare/', {}, content_type='application/json')
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()['ungrouped_count'], 1)
-        self.assertEqual(r.json()['topics'], [])
-        self.assertEqual(MessageTopics.objects.get(message=self.message).labels, [])
+        self.assertEqual(r.status_code, 503)
+        self.assertFalse(MessageTopics.objects.filter(message=self.message).exists())
         self.assertEqual(self.model.call_count, 2)
 
     def test_failed_summary_keeps_topic_and_original_evidence(self):
@@ -219,7 +237,9 @@ class TopicTests(TestCase):
         self.assertEqual(first['message_count'], 3)
         declaration.delete()
         # Even before a refresh, stale aliases are not returned by the sources API.
-        self.assertEqual(self.client.get(f"/api/topics/{first['id']}/messages/").status_code, 404)
+        saved = self.client.get(f"/api/topics/{first['id']}/messages/")
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()['count'], 1)
         current = self.prepare()
         self.assertEqual(current['topics'][0]['message_count'], 1)
         self.assertEqual(current['ungrouped_count'], 1)

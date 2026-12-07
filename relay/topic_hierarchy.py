@@ -70,6 +70,13 @@ def thread_group(owner, groups, key):
 
 
 def nest_cards(owner, groups, cards):
+    # Presentation preference only: retain source messages and grouping evidence.
+    import re
+    from .models import TopicCorrections
+    record = TopicCorrections.objects.filter(owner=owner).first()
+    normalize = lambda name: re.sub(r'[^\w]', '', name.casefold())
+    hidden = {normalize(name) for name in (record.state.get('hidden_card_names', []) if record else [])}
+    cards = [card for card in cards if normalize(card['name']) not in hidden]
     parents, kinds = structure(owner, groups)
     by_id = {card['id']: dict(card, children=[], kind=kinds[card['id']], direct_message_count=card['message_count']) for card in cards}
     for key, card in by_id.items():

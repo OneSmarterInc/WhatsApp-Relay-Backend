@@ -3,6 +3,7 @@ from unittest.mock import patch
 from django.test import SimpleTestCase
 from django.db import OperationalError
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from .errors import api_exception_handler
 from .topic_discovery import useful_name, acknowledgement
 
@@ -17,9 +18,13 @@ class RecoveryTests(SimpleTestCase):
 
     def test_worker_closes_connections_after_success_and_failure(self):
         for error in (None,OperationalError('connection slots exhausted')):
-            with patch('relay.management.commands.relay_worker.run_step',side_effect=error,return_value=False), patch('relay.management.commands.relay_worker.connections.close_all') as close:
-                call_command('relay_worker',once=True,stdout=StringIO(),stderr=StringIO())
-                close.assert_called_once()
+            with patch('relay.management.commands.relay_worker.run_step',side_effect=error,return_value=False), patch('relay.management.commands.relay_worker.connections') as connections:
+                if error:
+                    with self.assertRaises(CommandError):
+                        call_command('relay_worker',once=True,stdout=StringIO(),stderr=StringIO())
+                else:
+                    call_command('relay_worker',once=True,stdout=StringIO(),stderr=StringIO())
+                self.assertEqual(connections.close_all.call_count, 2)
 
     def test_greetings_and_announcements_are_not_workstreams(self):
         for name in ['Hi everyone','Hello team','Hey guys','Good morning everyone']:

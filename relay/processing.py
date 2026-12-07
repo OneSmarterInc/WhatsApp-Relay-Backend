@@ -61,7 +61,7 @@ class Processing(APIView):
         groups=grouped(request.user)
         # Derive saved versions without contacting Ollama on a polling GET.
         versions=list(MessageTopics.objects.filter(message__chat__owner=request.user).values_list('version',flat=True).distinct())
-        cards=cards_for(request.user,groups,versions[0] if len(versions)==1 else '')
+        cards=cards_for(request.user,groups,versions[0] if len(versions)==1 else '', retain_saved=True)
         job=ProcessingJob.objects.filter(owner=request.user).first()
         count=Message.objects.filter(chat__owner=request.user).count()
         # A completed job may belong to an earlier discovery configuration.

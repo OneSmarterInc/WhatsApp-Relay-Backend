@@ -63,7 +63,7 @@ class WorkflowTests(TestCase):
         work=self.post(f'topics/{self.first}/structure/',{'action':'create','name':'Checkout','kind':'work'}).json()['topic_id']
         self.correct(self.first, action='move',target=work,message_ids=[str(self.a.pk)])
         from .workspace_views import FIELDS
-        with patch('relay.ai.retrieve',side_effect=lambda q,ms,*a:list(ms.values(*FIELDS))), patch('relay.ai.generate',return_value={'answer':'ok','results':[]}) as model:
+        with patch('relay.ai.retrieve',side_effect=lambda q,ms,*a,**kw:list(ms.values(*FIELDS))), patch('relay.ai.generate',return_value={'answer':'ok','results':[]}) as model:
             self.assertEqual(self.post('ask/',{'query':'Show updates','topic_id':self.first}).status_code,200)
             self.assertEqual({r['id'] for r in model.call_args.args[1]},{self.a.pk,self.b.pk})
             self.assertEqual(self.post('ask/',{'query':'Show updates','topic_id':work}).status_code,200)

@@ -82,21 +82,22 @@ def index_pending(messages,version,batch=None):
     # Imported messages are immutable; model/prompt/chunk changes invalidate this version.
     indexed=SemanticDocument.objects.filter(message_id=OuterRef('pk'),version=version)
     pending=messages.annotate(ready=Exists(indexed)).filter(ready=False).order_by('id')
-    started=time.monotonic()
-    for message in pending.select_related('chat')[:batch]:
-        if time.monotonic()-started>40:break
-        parts=chunks(message.text)
-        vectors=[]
-        for i in range(0,len(parts),8):
-            vectors.extend(embed(['title: Chat message | text: '+message.sender+': '+p['text'] for p in parts[i:i+8]]))
-        for part,vector in zip(parts,vectors):part['vector']=vector
+    selected = [(message, chunks(message.text)) for message in pending.select_related('chat')[:batch]]
+    flattened = [(message, part) for message, parts in selected for part in parts]
+    for i in range(0, len(flattened), 8):
+        segment = flattened[i:i+8]
+        vectors = embed(['title: Chat message | text: '+message.sender+': '+part['text'] for message, part in segment])
+        for (_, part), vector in zip(segment, vectors):
+            part['vector'] = vector
+    for message, parts in selected:
         # Lock/recheck the message so a concurrent delete cannot resurrect its index.
         with transaction.atomic():
-            if Message.objects.select_for_update().filter(pk=message.pk,chat__owner_id=message.chat.owner_id).exists():
+            current = Message.objects.select_for_update().filter(pk=message.pk,chat__owner_id=message.chat.owner_id).first()
+            if current and content_hash(current) == content_hash(message):
                 SemanticDocument.objects.update_or_create(message=message,defaults={'version':version,'content_hash':content_hash(message),'chunks':parts})
     return pending.count()
 
-def retrieve(question,messages,translated=None):
+def retrieve(question,messages,translated=None, *, require_relevance=False):
     count=messages.count()
     if not count:return []
     if count>MAX_SCAN_CHUNKS:raise SemanticError('Select a smaller chat for local semantic search; this scope exceeds the exact-search limit.')
@@ -120,6 +121,8 @@ def retrieve(question,messages,translated=None):
             vector=part['vector']
             if len(vector)!=DIMENSIONS:raise SemanticError('Stored index is invalid. Rebuild the semantic index.')
             score=max(sum(a*b for a,b in zip(q,vector)) for q in question_vectors)
+            if require_relevance and score < settings.SEARCH_MIN_SIMILARITY_PERCENT / 100:
+                continue
             # Exact names/details complement multilingual semantic recall; never prefilter candidates.
             words=set(re.findall(r'\w+',part['text'].casefold()))
             rank=score+(0.15*len(terms & words)/len(terms) if terms else 0)

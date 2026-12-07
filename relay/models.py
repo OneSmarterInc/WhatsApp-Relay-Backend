@@ -132,3 +132,19 @@ class CorrectionEvent(models.Model):
     after = models.JSONField(default=dict)
     undone = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class AskHistory(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(User, on_delete=models.CASCADE)
+    question = models.CharField(max_length=300)
+    topic_id = models.CharField(max_length=80, blank=True)
+    chat_id = models.CharField(max_length=36, blank=True)
+    scope_name = models.CharField(max_length=200, default='All imported chats')
+    payload = models.JSONField(default=dict)
+    source_hashes = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        indexes = [models.Index(fields=['owner', '-created_at'], name='ask_owner_created_idx')]

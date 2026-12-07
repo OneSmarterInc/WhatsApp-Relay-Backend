@@ -1,7 +1,11 @@
 from django.urls import path
+from relay import ask_history
 from relay import auth_views, views, workspace_views, ai, topics, mobile_auth, topic_corrections, topic_hierarchy, workflow_views, processing
 
 urlpatterns = [
+    path('api/ask/history/', ask_history.History.as_view()),
+    path('api/ask/history/<uuid:pk>/', ask_history.HistoryDetail.as_view()),
+    path('api/ask/sources/<uuid:pk>/', ask_history.SourceContext.as_view()),
     path('api/processing/', processing.Processing.as_view()),
     path('api/corrections/history/', workflow_views.History.as_view()),
     path('api/ungrouped/', workflow_views.Ungrouped.as_view()),

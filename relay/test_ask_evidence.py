@@ -7,6 +7,11 @@ from . import test_semantic as fixtures
 
 
 class EvidenceAnswerTests(SimpleTestCase):
+    def setUp(self):
+        reviewer = patch('relay.ai.relevant_evidence', side_effect=lambda q, rows: (rows, True))
+        reviewer.start()
+        self.addCleanup(reviewer.stop)
+
     @patch('relay.ai.urllib.request.build_opener')
     def test_real_quote_cannot_authorize_invented_completion(self,opener):
         text='You have extracted all the data right?'

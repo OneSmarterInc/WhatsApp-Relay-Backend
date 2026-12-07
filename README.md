@@ -201,6 +201,28 @@ Multilingual embeddings remain the recall mechanism. Exact question terms provid
 This change requires a backend restart only, with no additional schema migration or frontend build. Regression tests cover invented conclusions attached to real citations, absent evidence, source truncation, project-name ranking and context scope isolation. Model selection quality on live questions still needs evaluation; no perfect-accuracy claim is made.
 # Runtime configuration
 
+## Incremental imports and processing
+
+For a repeat WhatsApp export, choose the existing conversation before previewing.
+The preview shows new messages, duplicates and skipped initial lines. Confirmation
+rechecks counts under the account lock, applies quota only to new messages, and
+queues AI work only when messages were inserted. Matching uses the exported
+timestamp, sender and text within the chosen chat; changed text is treated as a
+new record because TXT exports do not include stable WhatsApp message IDs.
+
+Saved cards and source threads remain readable while configuration changes are
+processed. Cached summaries are retained only when their cited excerpts still
+match messages in the group and are marked as updating when outdated. Original
+messages and manual corrections remain owner-scoped. Uncertain messages stay in
+the existing ungrouped review view; an AI failure is reported for retry rather
+than saved as a successful empty classification.
+
+Embedding requests batch short messages together. Registry additions retain
+supported assigned messages and unchanged group summaries; previously unassigned
+messages can be reconsidered. Changing an embedding model still requires a new
+index, while changing grouping settings does not change embedding cache keys.
+
+
 All backend runtime settings are loaded from `backend/.env`. Use `.env.example`
 as a reference; never overwrite an existing `.env` with the example because it
 does not contain your database password or Django secret. Existing process
@@ -228,4 +250,23 @@ migration or frontend rebuild is needed solely to change these settings.
 `.gitignore` excludes private environment files, credentials and database backups;
 the secret-free `.env.example` can be committed. Backend secrets must never be
 placed in Expo public environment variables.
+
+# Saved Ask answers
+
+Ask applies a minimum raw cosine score before keyword boosts (`SEARCH_MIN_SIMILARITY_PERCENT`, default 35).
+This is a retrieval filter, not an accuracy percentage; tune it against representative multilingual questions.
+A separate local evidence review checks whether each candidate answers the question, is merely related,
+or is unrelated. Only directly answering sources can support an answer; nearby context cannot answer alone.
+No matching sources and related-but-insufficient evidence have distinct empty states. Invalid reviews or
+AI outages remain errors, not claims that messages are missing. The extra local review adds inference time.
+Existing saved answers are snapshots: ask the question again to apply the new relevance checks.
+
+Apply migrations before using the updated Ask screen (`python manage.py migrate`).
+Ask history is private to each account and persists across logout. Project/workstream
+filters include descendants; an optional chat filter narrows that scope further.
+Click citations to read the original message and adjacent context. Answers without
+supporting evidence explicitly say so; service errors are not saved as answers.
+Deleting a saved answer does not delete imported messages. If a source is changed
+or deleted, the saved answer is redacted when history is loaded again. Saved answers
+are snapshots; ask again to include newer imports.
 

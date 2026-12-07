@@ -8,6 +8,16 @@ def unit(n=0):
     return [1.0 if i==n else 0.0 for i in range(DIMENSIONS)]
 
 class SemanticTests(TestCase):
+    def test_short_messages_share_embedding_request_and_cache(self):
+        for n in range(5):
+            self.create(self.chat, f'Project update number {n}')
+        self.assertEqual(index_pending(self.messages, 'batch-v1'), 0)
+        self.assertEqual(self.encoder.call_count, 1)
+        self.assertEqual(len(self.encoder.call_args.args[0]), 6)
+        self.encoder.reset_mock()
+        self.assertEqual(index_pending(self.messages, 'batch-v1'), 0)
+        self.encoder.assert_not_called()
+
     def setUp(self):
         self.user=User.objects.create_user('semantic@example.test','Long-test-password-928')
         self.other=User.objects.create_user('foreign@example.test','Long-test-password-928')

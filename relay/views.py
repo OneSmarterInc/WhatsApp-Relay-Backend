@@ -13,6 +13,21 @@ from .models import Chat, Message, ImportBatch, User
 from .limits import limit
 
 
+def record_fingerprint(record):
+    return hashlib.sha256((record['timestamp']+'\0'+record['sender']+'\0'+record['text']).encode()).hexdigest()
+
+
+def import_counts(records, chat):
+    existing = set(Message.objects.filter(chat=chat).values_list('fingerprint', flat=True)) if chat else set()
+    new = []
+    for record in records:
+        key = record_fingerprint(record)
+        if key not in existing:
+            new.append((key, record))
+            existing.add(key)
+    return new, len(records)-len(new)
+
+
 class ImportPreview(APIView):
     def post(self, request):
         limit('import-preview', str(request.user.pk), 20, 3600)
@@ -27,6 +42,10 @@ class ImportPreview(APIView):
         if '\x00' in text:
             raise ValidationError('Binary content is not accepted.')
         name = request.data.get('name', '').strip()
+        target = request.data.get('chat_id')
+        destination = get_object_or_404(Chat, pk=target, owner=request.user) if target else None
+        if destination:
+            name = destination.name
         order = request.data.get('date_order', 'DMY')
         if not name or len(name) > 120 or order not in ('DMY', 'MDY'):
             raise ValidationError('Enter a chat name and valid date order.')
@@ -63,8 +82,9 @@ class ImportPreview(APIView):
             User.objects.select_for_update().get(pk=request.user.pk)
             if ImportBatch.objects.filter(owner=request.user, status='preview', expires_at__gt=timezone.now()).count() >= settings.IMPORT_MAX_PENDING:
                 raise ValidationError('Remove or confirm pending imports first.')
-            batch = ImportBatch.objects.create(owner=request.user, filename='chat-export.txt', chat_name=name, date_order=order, timezone_name=str(zone), records=records, total=len(records), warnings=[f'{len(skipped)} initial lines ignored'], expires_at=timezone.now()+timedelta(hours=settings.IMPORT_TTL_HOURS))
-        return Response({'id': str(batch.pk), 'total': batch.total, 'preview': records[:10], 'warnings': batch.warnings}, status=201)
+            batch = ImportBatch.objects.create(owner=request.user, chat=destination, filename='chat-export.txt', chat_name=name, date_order=order, timezone_name=str(zone), records=records, total=len(records), warnings=[f'{len(skipped)} initial lines ignored'], expires_at=timezone.now()+timedelta(hours=settings.IMPORT_TTL_HOURS))
+            new, duplicates = import_counts(records, destination)
+        return Response({'id': str(batch.pk), 'total': batch.total, 'new_count': len(new), 'duplicate_count': duplicates, 'skipped_count': len(skipped), 'chat_id': str(destination.pk) if destination else None, 'preview': records[:10], 'warnings': batch.warnings}, status=201)
 
 
 class ImportConfirm(APIView):
@@ -77,13 +97,13 @@ class ImportConfirm(APIView):
                 return Response({'chat_id': str(batch.chat_id), 'inserted': batch.inserted, 'duplicates': batch.duplicates})
             if batch.expires_at <= timezone.now():
                 raise ValidationError('Preview expired. Upload again.')
-            target = request.data.get('chat_id')
+            target = request.data.get('chat_id') or batch.chat_id
             chat = get_object_or_404(Chat, pk=target, owner=request.user) if target else Chat.objects.create(owner=request.user, name=batch.chat_name)
-            if Message.objects.filter(chat__owner=request.user).count() + batch.total > settings.USER_MAX_MESSAGES:
+            new, duplicates = import_counts(batch.records, chat)
+            if Message.objects.filter(chat__owner=request.user).count() + len(new) > settings.USER_MAX_MESSAGES:
                 raise ValidationError('Account message quota exceeded.')
             inserted = 0
-            for r in batch.records:
-                fingerprint = hashlib.sha256((r['timestamp']+'\0'+r['sender']+'\0'+r['text']).encode()).hexdigest()
+            for fingerprint, r in new:
                 _, created = Message.objects.get_or_create(chat=chat, fingerprint=fingerprint, defaults=r)
                 inserted += int(created)
             batch.chat, batch.status, batch.inserted, batch.duplicates = chat, 'complete', inserted, batch.total-inserted
@@ -91,7 +111,8 @@ class ImportConfirm(APIView):
             batch.save()
             # Save the queue entry in the same transaction as the imported messages.
             from .processing import enqueue
-            enqueue(request.user)
+            if inserted:
+                enqueue(request.user)
         return Response({'chat_id': str(chat.pk), 'inserted': inserted, 'duplicates': batch.duplicates})
 
 
