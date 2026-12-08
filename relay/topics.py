@@ -2,7 +2,9 @@ from django.conf import settings
 """Owner-scoped dynamic project/topic discovery and source-backed summaries."""
 import hashlib
 import json
+import logging
 import re
+from time import perf_counter
 from django.db import transaction
 from django.db.models import Exists, OuterRef
 from django.core.serializers.json import DjangoJSONEncoder
@@ -16,6 +18,8 @@ from .limits import limit
 from .topic_language import localize_topic
 from .topic_discovery import DISCOVERY_VERSION, BATCH_SIZE, discover, mentions, topic_id, valid_name, useful_name, project_catalog, supported_work_title, project_mentions
 
+logger = logging.getLogger(__name__)
+
 CLASS_VERSION = DISCOVERY_VERSION
 from config.runtime import fingerprint
 SUMMARY_VERSION = 'summary-v10:'+fingerprint(settings.AI_TOPIC_MODEL,settings.AI_TEMPERATURE,settings.AI_CONTEXT_TOKENS,settings.AI_TOPIC_MAX_TOKENS)
@@ -26,8 +30,9 @@ def registry_signature(registry):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def grouped(owner, version=None):
-    registry = project_catalog(Message.objects.filter(chat__owner=owner).order_by('timestamp', 'chat_id', 'source_line'))
+def grouped(owner, version=None, registry=None):
+    if registry is None:
+        registry = project_catalog(Message.objects.filter(chat__owner=owner).order_by('timestamp', 'chat_id', 'source_line'))
     rows = MessageTopics.objects.filter(message__chat__owner=owner)
     if version:
         rows = rows.filter(version=version)
@@ -189,6 +194,7 @@ class PrepareTopics(APIView):
             raise ValidationError(f'Automatic topics support up to {settings.SEARCH_MAX_SCAN_CHUNKS} messages per account.')
         if not LOCK.acquire(blocking=False):
             return Response({'status': 'busy', 'retry_after': 5, 'topics': []}, status=202, headers={'Retry-After': '5'})
+        batch_started = perf_counter()
         try:
             embedding_version = model_version()
             registry = project_catalog(messages.order_by('timestamp', 'chat_id', 'source_line').iterator(chunk_size=200))
@@ -205,7 +211,7 @@ class PrepareTopics(APIView):
             remaining = index_pending(messages, embedding_version)
             if remaining:
                 return Response({'status': 'indexing', 'remaining': remaining, 'topics': [], 'progress': {'stage':'semantic indexing','completed':count-remaining,'total':count}}, status=202)
-            groups = grouped(request.user, version)
+            groups = grouped(request.user, version, registry=registry)
             # If all evidence for a named topic was removed, reconsider its continuations.
             from .models import TopicCorrections
             from .topic_corrections import resolve
@@ -217,8 +223,9 @@ class PrepareTopics(APIView):
                 if any(resolve(label.get('topic'), overrides.get('redirects', {})) not in groups for label in item.labels):
                     item.delete()
             pending = messages.annotate(done=Exists(MessageTopics.objects.filter(message_id=OuterRef('pk'), version=version))).filter(done=False)
-            if pending.exists():
-                checkpoint('project grouping',count-pending.count(),count)
+            pending_count = pending.count()
+            if pending_count:
+                checkpoint('project grouping', count - pending_count, count)
                 documents = list(SemanticDocument.objects.filter(message_id__in=pending.values('id'), version=embedding_version)
                     .select_related('message__chat').order_by('message__timestamp', 'message__chat_id', 'message__source_line', 'message_id')[:BATCH_SIZE])
                 for key, group in groups.items():
@@ -226,24 +233,42 @@ class PrepareTopics(APIView):
                         registry[key]['parts'] = group['parts']
                     else:
                         registry[key] = group
+                discovery_started = perf_counter()
+                selected_count = len(documents)
+                attempt_size = selected_count
+                fallback = False
                 try:
-                    assignments = discover(documents, registry)
-                except ModelFailure:
-                    # Reduce the context on the next attempt; never invent a label.
-                    # Process one message so a bad batch cannot block the whole library.
-                    try:
-                        assignments = discover(documents[:1], registry)
-                    except ModelFailure:
-                        # Failure is not evidence that a message has no project.
-                        # Keep the previous assignment and allow a visible retry.
-                        raise
+                    while True:
+                        try:
+                            assignments = discover(documents[:attempt_size], registry)
+                            break
+                        except ModelFailure:
+                            if attempt_size <= 1 and (selected_count > 1 or attempt_size == 0):
+                                raise
+                            fallback = True
+                            if selected_count == 1:
+                                # Preserve the existing retry for a single invalid response.
+                                assignments = discover(documents, registry)
+                                break
+                            attempt_size //= 2
+                            logger.warning('Project grouping retrying with smaller batch: selected=%d retry_size=%d',
+                                           selected_count, attempt_size)
+                except (ModelFailure, SemanticError):
+                    logger.warning('Project grouping discovery failed: selected=%d attempt_size=%d discovery_seconds=%.2f',
+                                   selected_count, attempt_size, perf_counter() - discovery_started)
+                    raise
+                discovery_seconds = perf_counter() - discovery_started
+                saved = 0
                 for doc, labels in assignments:
                     with transaction.atomic():
                         current = Message.objects.select_for_update().filter(pk=doc.message_id, chat__owner=request.user).first()
                         if current and content_hash(current) == doc.content_hash:
                             MessageTopics.objects.update_or_create(message=current,
                                 defaults={'version': version, 'content_hash': doc.content_hash, 'labels': labels})
+                            saved += 1
                 remaining = pending.count()
+                logger.warning('Project grouping batch: selected=%d saved=%d remaining=%d fallback=%s discovery_seconds=%.2f batch_seconds=%.2f',
+                               len(documents), saved, remaining, fallback, discovery_seconds, perf_counter() - batch_started)
                 if remaining:
                     return Response({'status': 'grouping', 'remaining': remaining, 'topics': [], 'discovery': 'dynamic', 'progress': {'stage':'project grouping','completed':count-remaining,'total':count}}, status=202)
             groups = grouped(request.user, version)

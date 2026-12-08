@@ -7,13 +7,17 @@ messages remain ungrouped. Original messages are never rewritten.
 """
 import hashlib
 import json
+import logging
 import re
+from time import perf_counter
 import unicodedata
 from urllib.parse import urlsplit
 from .ai import ModelFailure
 from config.runtime import fingerprint
 MODEL = settings.AI_TOPIC_MODEL
 from .semantic import local_json
+
+logger = logging.getLogger(__name__)
 
 DISCOVERY_VERSION = 'discovery-v9:'+fingerprint(MODEL,settings.OLLAMA_BASE_URL,settings.AI_CONTEXT_TOKENS,settings.AI_TEMPERATURE,settings.AI_TOPIC_MAX_TOKENS)
 BATCH_SIZE = settings.AI_TOPIC_BATCH_SIZE
@@ -210,10 +214,10 @@ def similarity(parts, other):
                 for p in parts for q in other), default=-1)
 
 
-def candidates(documents, groups):
+def candidates(documents, groups, contexts):
     """Bound the local prompt to the most relevant existing owner-only topics."""
     ranked = []
-    context_text=' '.join(row['text'] for document in documents for row in nearby(document))
+    context_text = ' '.join(row['text'] for context in contexts for row in context)
     for key, group in groups.items():
         vectors = group['parts'][:8]
         score = max((similarity(d.chunks, vectors) for d in documents), default=-1)
@@ -230,20 +234,28 @@ def discover(documents, groups):
     documents = [doc for doc in documents if doc not in ignored]
     if not documents:
         return [(doc, []) for doc in ignored]
-    known = candidates(documents, groups)
+    contexts = [nearby(document) for document in documents]
+    known = candidates(documents, groups, contexts)
     for document in documents:
         for name in explicit_projects(document.message.text):
             known.setdefault(topic_id(name), {'name': name, 'kind': 'project', 'parts': document.chunks})
     sources = []
     selected = []
-    for document in documents:
+    prompt_sources = []
+    source_bytes = 2
+    for document, context in zip(documents, contexts):
         # Long messages remain intact in storage; use a bounded original excerpt here.
         # Prefer an excerpt naming an already discovered project, even late in a message.
         part = next((p for p in document.chunks if any(project_mentions(g, p['text']) for g in known.values())), document.chunks[0])
-        source = {'source': len(sources)+1, 'text': part['text'], 'preceding_context': nearby(document)}
-        if sources and len(json.dumps(sources+[source], ensure_ascii=False).encode()) > 6500:
+        source = {'source': len(sources)+1, 'text': part['text'], 'preceding_context': context}
+        # IDs and hashes validate evidence locally. The model only needs the text.
+        prompt_source = dict(source, preceding_context=[{'text': row['text']} for row in context])
+        next_size = len(json.dumps(prompt_source, ensure_ascii=False, separators=(',', ':')).encode()) + bool(sources)
+        if sources and source_bytes + next_size > 6500:
             break
+        source_bytes += next_size
         sources.append(source)
+        prompt_sources.append(prompt_source)
         selected.append((document, part))
     if not sources:
         return []
@@ -271,14 +283,24 @@ def discover(documents, groups):
         'filenames, new project, vague updates or sentence fragments. Omit sources lacking a clear subject. '
         'Keep distinct named projects separate. Return JSON assignments with source, name and kind. /no_think'
     )
-    context = {'existing_topics': [{'name': g['name'], 'kind': g['kind'], 'aliases': g.get('aliases', [])} for g in known.values()], 'messages': sources}
-    if len(json.dumps(context, ensure_ascii=False).encode()) > MAX_PROMPT_BYTES:
+    hints = [{'name': g['name'], 'kind': g['kind'], 'aliases': g.get('aliases', [])} for g in known.values()]
+    prompt = {'existing_topics': hints, 'messages': prompt_sources}
+    prompt_json = json.dumps(prompt, ensure_ascii=False, separators=(',', ':'))
+    while hints and len(prompt_json.encode()) > MAX_PROMPT_BYTES:
+        hints.pop()
+        prompt_json = json.dumps(prompt, ensure_ascii=False, separators=(',', ':'))
+    if len(prompt_json.encode()) > MAX_PROMPT_BYTES:
         raise ModelFailure('Discovery context exceeds limit')
-    response = local_json('chat', {'model': MODEL, 'stream': False, 'think': False,
-        'format': schema, 'keep_alive': settings.AI_KEEP_ALIVE,
-        'options': {'temperature': settings.AI_TEMPERATURE, 'num_ctx': settings.AI_CONTEXT_TOKENS, 'num_predict': settings.AI_TOPIC_MAX_TOKENS},
-        'messages': [{'role': 'system', 'content': system},
-                     {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}]}, limit=65536)
+    model_started = perf_counter()
+    try:
+        response = local_json('chat', {'model': MODEL, 'stream': False, 'think': False,
+            'format': schema, 'keep_alive': settings.AI_KEEP_ALIVE,
+            'options': {'temperature': settings.AI_TEMPERATURE, 'num_ctx': settings.AI_CONTEXT_TOKENS, 'num_predict': settings.AI_TOPIC_MAX_TOKENS},
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': prompt_json}]}, limit=65536)
+    finally:
+        logger.warning('Project grouping Ollama request: messages=%d elapsed_seconds=%.2f',
+                       len(sources), perf_counter() - model_started)
     try:
         if not response.get('done') or response.get('done_reason') == 'length':
             raise ValueError()
